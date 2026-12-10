@@ -1,6 +1,9 @@
 package org.mtr.gtnh;
 
+import io.netty.buffer.Unpooled;
 import net.minecraft.entity.player.EntityPlayerMP;
+import net.minecraft.network.PacketBuffer;
+import net.minecraft.network.play.client.C03PacketPlayer;
 import net.minecraft.util.AxisAlignedBB;
 import org.mtr.core.data.*;
 import org.mtr.core.operation.*;
@@ -26,6 +29,8 @@ public final class RidingPermissions {
     private static final Map<EntityPlayerMP, Selection> RIDERS = new WeakHashMap<>();
     // Retain active intent through short Core read gaps; revoke must still reach its captured Core source.
     private static final Map<EntityPlayerMP, PassengerHold> PASSENGER_HOLDS = new HashMap<>();
+    private static final org.apache.logging.log4j.Logger LOGGER = org.apache.logging.log4j.LogManager.getLogger("MTRRiding");
+    private static long nextRide;
     private RidingPermissions() {}
 
     private static boolean lifecycleInstalled;
@@ -64,14 +69,30 @@ public final class RidingPermissions {
         // Keep is membership only: retaining this view changes no pose or freshness timestamp.
         if (previous != null && previous.world == world.data && previous.source == source
                 && previous.vehicleIds.equals(vehicles) && previous.liftIds.equals(lifts)) return;
-        // Actual world/source/membership changes invalidate the old query generation.
+        // World and simulator identity delimit reads; membership changes trim each outstanding read.
         View view = new View(world, source, vehicles, lifts, liftPath);
         if (previous != null && previous.world == world.data && previous.source == source) {
+            view.lastReadAt = previous.lastReadAt;
+            view.readGap = previous.readGap;
+            view.readLatency = previous.readLatency;
+            view.lastReadCrossedChange = previous.lastReadCrossedChange;
+            if (previous.pending != null) {
+                view.pending = previous.pending;
+                view.nextQueryAt = previous.nextQueryAt;
+                view.pendingVehicles = retained(previous.pendingVehicles, previous.vehicleIds, vehicles);
+                view.pendingLifts = retained(previous.pendingLifts, previous.liftIds, lifts);
+            }
             previous.vehicles.forEach((id, snapshot) -> { if (vehicles.contains(id)) view.vehicles.put(id, snapshot); });
             previous.lifts.forEach((id, snapshot) -> { if (lifts.contains(id)) view.lifts.put(id, snapshot); });
         }
         VIEWS.put(response.uuid, view);
         refreshRiders(response.uuid);
+    }
+
+    private static Set<Long> retained(Set<Long> eligible, Set<Long> before, Set<Long> after) {
+        Set<Long> retained = new HashSet<>(eligible == null ? before : eligible);
+        retained.retainAll(after);
+        return retained;
     }
 
     /** Native world END tick: accept detached Core reads, then schedule at most one read per view. */
@@ -98,13 +119,21 @@ public final class RidingPermissions {
         CoreRidingSnapshots.Pending pending = view.pending;
         if (pending == null || !pending.done) return false;
         view.pending = null;
+        Set<Long> allowedVehicles = view.pendingVehicles, allowedLifts = view.pendingLifts;
+        view.pendingVehicles = view.pendingLifts = null;
+        view.lastReadCrossedChange = allowedVehicles != null;
+        view.readLatency = now - pending.requestedAt;
+        view.readGap = view.lastReadAt < 0 ? -1 : pending.requestedAt - view.lastReadAt;
+        view.lastReadAt = pending.requestedAt;
         if (pending.result != null && now >= pending.requestedAt && now - pending.requestedAt < FRESH_TICKS) {
             Map<Long, Snapshot> vehicles = new HashMap<>(), lifts = new HashMap<>();
             pending.result.lifts.forEach((id, json) -> {
+                if (allowedLifts != null && !allowedLifts.contains(id)) return;
                 try { lifts.put(id, lift(new Lift(new JsonReader(Utilities.parseJson(json)), new Data() {}), pending.requestedAt, view.lifts.get(id), view.liftPath)); }
                 catch (RuntimeException invalid) { /* Invalid current data removes the old cabin. */ }
             });
             pending.result.vehicles.forEach((id, json) -> {
+                if (allowedVehicles != null && !allowedVehicles.contains(id)) return;
                 try { vehicles.put(id, vehicle(CoreRidingVehicle.parse(json), pending.requestedAt, view.vehicles.get(id))); }
                 catch (RuntimeException invalid) { /* Invalid current data removes the old cabin. */ }
             });
@@ -123,7 +152,7 @@ public final class RidingPermissions {
         if (selected == null || selected.replayingMovement) return false;
         if (view == null || view.world != player.worldObj || view.dimension != player.dimension
                 || !selected.matches(view, selected.siding, selected.id, selected.car, selected.gangway)) {
-            revoke(new ServerPlayerEntity(player)); return false;
+            revokeFailure(new ServerPlayerEntity(player), "view_changed"); return false;
         }
         long now = player.worldObj.getTotalWorldTime();
         acceptCompleted(player.getUniqueID(), view, now);
@@ -131,7 +160,7 @@ public final class RidingPermissions {
         if (RIDERS.get(player) != selected || !PlayerPhysics.authorized(player) || snapshot == null || !snapshot.fresh(now)) return false;
         DeferredMovement previous = selected.movement;
         if (previous != null) {
-            if (!previous.current(player) || previous.expired(now)) { rejectMovement(player, selected); return true; }
+            if (!previous.current(player) || previous.expired(now)) { rejectMovement(player, selected, previous.expired(now) ? "deferred_timeout" : "connection_changed"); return true; }
             selected.movement.packet = packet;
             if (snapshot.freshAt > previous.snapshotAt) { selected.movement = null; return false; }
             applyHeldLook(handler, packet);
@@ -139,8 +168,8 @@ public final class RidingPermissions {
         }
         if (player.playerNetServerHandler != handler || !handler.netManager.isChannelOpen()) return false;
         List<AxisAlignedBB> bounds = selected.bounds(snapshot, now);
-        if (bounds.isEmpty()) { revoke(new ServerPlayerEntity(player)); return false; }
-        if (selected.frozen && !selected.frozenProof(player, snapshot, now)) { revoke(new ServerPlayerEntity(player)); return false; }
+        if (bounds.isEmpty()) { revokeFailure(new ServerPlayerEntity(player), "discontinuous_history"); return false; }
+        if (selected.frozen && !selected.frozenProof(player, snapshot, now)) { revokeFailure(new ServerPlayerEntity(player), "frozen_proof_lost"); return false; }
         List<AxisAlignedBB> current = snapshot.bounds(selected.car, selected.gangway, now);
         if (snapshot.sweeping(now) && contains(current, packet.func_149464_c(), packet.func_149467_d(), packet.func_149472_e())) {
             // Commit only by matching these coordinates to the actual native player on the next refresh.
@@ -169,10 +198,35 @@ public final class RidingPermissions {
     private static void applyHeldLook(net.minecraft.network.NetHandlerPlayServer handler,
             net.minecraft.network.play.client.C03PacketPlayer packet) {
         // Only position waits for Core evidence; native look/ground ordering continues immediately.
-        handler.processPlayer(packet.func_149463_k()
-            ? new net.minecraft.network.play.client.C03PacketPlayer.C05PacketPlayerLook(
-                packet.func_149462_g(), packet.func_149470_h(), packet.func_149465_i())
-            : new net.minecraft.network.play.client.C03PacketPlayer(packet.func_149465_i()));
+        handler.processPlayer(nativeMovement(packet, false, packet.func_149465_i()));
+    }
+
+    // Dedicated 1.7.10 retains the wire decoders and removes the client-side convenience constructors.
+    private static C03PacketPlayer nativeMovement(C03PacketPlayer source, boolean position, boolean onGround) {
+        PacketBuffer data = new PacketBuffer(Unpooled.buffer(33, 33));
+        try {
+            C03PacketPlayer result;
+            if (position) {
+                result = new C03PacketPlayer.C04PacketPlayerPosition();
+                data.writeDouble(source.func_149464_c());
+                data.writeDouble(source.func_149467_d());
+                data.writeDouble(source.func_149471_f());
+                data.writeDouble(source.func_149472_e());
+            } else if (source.func_149463_k()) {
+                result = new C03PacketPlayer.C05PacketPlayerLook();
+                data.writeFloat(source.func_149462_g());
+                data.writeFloat(source.func_149470_h());
+            } else {
+                result = new C03PacketPlayer();
+            }
+            data.writeBoolean(onGround);
+            result.readPacketData(data);
+            return result;
+        } catch (java.io.IOException impossible) {
+            throw new IllegalStateException("Unable to decode in-memory movement", impossible);
+        } finally {
+            data.release();
+        }
     }
 
     private static void resumeMovement(UUID uuid, View view, long now) {
@@ -182,25 +236,24 @@ public final class RidingPermissions {
             DeferredMovement movement = selected.movement;
             if (!movement.current(player) || movement.expired(now)
                     || !selected.matches(view, selected.siding, selected.id, selected.car, selected.gangway)
-                    || !PlayerPhysics.authorized(player)) { rejectMovement(player, selected); continue; }
+                    || !PlayerPhysics.authorized(player)) { rejectMovement(player, selected, movement.expired(now) ? "deferred_timeout" : "deferred_context_lost"); continue; }
             Snapshot snapshot = (selected.siding == 0 ? view.lifts : view.vehicles).get(selected.id);
-            if (snapshot == null || !snapshot.fresh(now)) { rejectMovement(player, selected); continue; }
+            if (snapshot == null || !snapshot.fresh(now)) { rejectMovement(player, selected, snapshot == null ? "missing_snapshot" : "stale_snapshot"); continue; }
             if (snapshot.freshAt <= movement.snapshotAt) continue;
             selected.movement = null;
             selected.replayingMovement = true;
             try {
                 net.minecraft.network.play.client.C03PacketPlayer packet = movement.packet;
-                movement.handler.processPlayer(new net.minecraft.network.play.client.C03PacketPlayer.C04PacketPlayerPosition(
-                    packet.func_149464_c(), packet.func_149467_d(), packet.func_149471_f(), packet.func_149472_e(), player.onGround));
+                movement.handler.processPlayer(nativeMovement(packet, true, player.onGround));
             }
             finally { selected.replayingMovement = false; }
         }
     }
 
-    private static void rejectMovement(EntityPlayerMP player, Selection selected) {
+    private static void rejectMovement(EntityPlayerMP player, Selection selected, String reason) {
         DeferredMovement movement = selected.movement;
         selected.movement = null;
-        revoke(new ServerPlayerEntity(player));
+        revokeFailure(new ServerPlayerEntity(player), reason);
         if (movement != null && movement.current(player)) movement.handler.setPlayerLocation(
             player.posX, player.posY, player.posZ, player.rotationYaw, player.rotationPitch);
     }
@@ -278,8 +331,8 @@ public final class RidingPermissions {
                     && (passengerHold || !snapshot.sweeping(now))) PASSENGER_HOLDS.put(player, new PassengerHold(view, siding, id, (int) car, player.playerNetServerHandler, rider,
                 rider.isDriver() && (controls[0] || controls[1]), passengerHold));
             return sanitized;
-        } catch (Rejected rejected) { revoke(holder); throw rejected; }
-        catch (IllegalArgumentException malformed) { revoke(holder); throw new Rejected("Malformed riding data"); }
+        } catch (Rejected rejected) { revokeFailure(holder, rejected.getMessage()); throw rejected; }
+        catch (IllegalArgumentException malformed) { revokeFailure(holder, "malformed_riding_data"); throw new Rejected("Malformed riding data"); }
     }
 
     public static synchronized boolean refresh(ServerPlayerEntity holder) {
@@ -289,18 +342,39 @@ public final class RidingPermissions {
         Snapshot snapshot = selected == null || view == null || view.world != player.worldObj || view.dimension != player.dimension ? null
             : (selected.siding == 0 ? view.lifts : view.vehicles).get(selected.id);
         long now = player.worldObj.getTotalWorldTime();
-        if (snapshot == null || !selected.matches(view, snapshot.siding, selected.id, selected.car, selected.gangway) || !snapshot.fresh(now) || selected.car >= snapshot.cabins.length
-                || !PlayerPhysics.authorized(player)) { revoke(holder); return false; }
+        if (selected == null) { revoke(holder); return false; }
+        String failure = null;
+        if (snapshot == null) failure = "missing_snapshot";
+        else if (!selected.matches(view, snapshot.siding, selected.id, selected.car, selected.gangway) || selected.car >= snapshot.cabins.length) failure = "cabin_changed";
+        else if (!snapshot.fresh(now)) failure = "stale_snapshot";
+        else if (!PlayerPhysics.authorized(player)) failure = "physics_expired";
+        if (failure != null) { revokeFailure(holder, failure); return false; }
         List<AxisAlignedBB> bounds = selected.bounds(snapshot, now);
-        if (bounds.isEmpty()) { revoke(holder); return false; }
+        if (bounds.isEmpty()) { revokeFailure(holder, "discontinuous_history"); return false; }
         if (selected.frozen || !contains(bounds, player.posX, player.posY, player.posZ)) {
-            if (!selected.frozenProof(player, snapshot, now)) { revoke(holder); return false; }
+            if (!selected.frozenProof(player, snapshot, now)) { revokeFailure(holder, selected.frozen ? "frozen_proof_lost" : "outside_cabin"); return false; }
             selected.frozen = true;
             // A stalled client retains flags, never the old position as movement authority.
             bounds = snapshot.bounds(selected.car, selected.gangway, now);
         }
         PlayerPhysics.authorize(player, bounds, snapshot.freshAt + FRESH_TICKS);
         return true;
+    }
+    private static void revokeFailure(ServerPlayerEntity holder, String reason) {
+        Selection selected = RIDERS.get(holder.data);
+        if (selected != null) {
+            View view = VIEWS.get(holder.getUuid());
+            long now = holder.data.worldObj.getTotalWorldTime();
+            Snapshot last = selected.history.peekLast();
+            LOGGER.warn("Ride reset ride=" + selected.ride + " reason=" + reason + " tick=" + now
+                + " snapshotAge=" + (last == null ? -1 : now - last.freshAt)
+                + " readGap=" + (view == null ? -1 : view.readGap)
+                + " readLatency=" + (view == null ? -1 : view.readLatency)
+                + " lastReadCrossedMembershipChange=" + (view != null && view.lastReadCrossedChange)
+                + " pendingAge=" + (view == null || view.pending == null ? -1 : now - view.pending.requestedAt)
+                + " pendingCrossedMembershipChange=" + (view != null && view.pendingVehicles != null));
+        }
+        revoke(holder);
     }
     public static synchronized void revoke(ServerPlayerEntity player) { releasePassengerHold(player.data, true); RIDERS.remove(player.data); PlayerPhysics.revoke(player.data); }
     public static synchronized void disconnect(ServerPlayerEntity player) { revoke(player); VIEWS.remove(player.getUuid()); }
@@ -635,6 +709,9 @@ public final class RidingPermissions {
         final Map<Long, Snapshot> vehicles = new HashMap<>(), lifts = new HashMap<>();
         final Set<Long> vehicleIds, liftIds;
         CoreRidingSnapshots.Pending pending; long nextQueryAt;
+        Set<Long> pendingVehicles, pendingLifts;
+        long lastReadAt = -1, readGap = -1, readLatency = -1;
+        boolean lastReadCrossedChange;
         final BiFunction<Position, Position, ObjectArrayList<Vector>> liftPath;
         View(ServerWorld world, CoreRidingSnapshots.Source source, Set<Long> vehicles, Set<Long> lifts,
                 BiFunction<Position, Position, ObjectArrayList<Vector>> liftPath) {
@@ -644,6 +721,7 @@ public final class RidingPermissions {
         }
     }
     private static final class Selection {
+        final long ride = ++nextRide;
         final long siding, id; final int car; final boolean gangway;
         final net.minecraft.world.World world; final CoreRidingSnapshots.Source source;
         final Deque<Snapshot> history = new ArrayDeque<>();
